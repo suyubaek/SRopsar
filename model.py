@@ -671,7 +671,7 @@ class SuperResolutionMapping(nn.Module):
     feature maps are integrated through convolutional layers and upsampling 
     units to leverage multiscale features effectively."
     """
-    def __init__(self, in_channels=1, base_channels=64, scale_factor=3):
+    def __init__(self, in_channels=1, base_channels=64, scale_factor=4):
         super(SuperResolutionMapping, self).__init__()
         self.scale_factor = scale_factor
         
@@ -683,7 +683,6 @@ class SuperResolutionMapping(nn.Module):
         )
         
         # Encoder: "convolutional layer followed by five blocks"
-        # [SCHEME_A] in_channels = 1 (fraction) + sar_channels (HR S1)，由 Model 传入
         self.conv_in = ConvBlock(in_channels, base_channels)
         self.enc1 = EncoderBlock(base_channels, base_channels * 2)
         self.enc2 = EncoderBlock(base_channels * 2, base_channels * 4)
@@ -717,34 +716,18 @@ class SuperResolutionMapping(nn.Module):
         self.fusion_conv = ConvBlock(base_channels * 4, base_channels)
         self.final_conv = nn.Conv2d(base_channels, 2, kernel_size=1)
     
-    def forward(self, fraction, sar_hr=None):
-        """[SCHEME_A] Super-resolution branch with optional HR SAR guidance
-
+    def forward(self, fraction):
+        """
+        Forward pass for super-resolution mapping
+        
         Args:
             fraction: Water fraction map [B, 1, H, W]
-            sar_hr:   HR SAR patch [B, C_sar, H_hr, W_hr] (e.g., C_sar=2 for VV/VH)
-
+        
         Returns:
             Water map logits [B, 2, H*scale, W*scale]
         """
-        # [SCHEME_A] 将 LR fraction 与 S1 在同一分辨率对齐后拼接，再做上采样
-        if sar_hr is not None:
-            # 真实场景中 S1 为 192×192，fraction 为 64×64，先将 S1 下采样到 LR 分辨率
-            if sar_hr.shape[-2:] != fraction.shape[-2:]:
-                sar_lr = F.interpolate(
-                    sar_hr,
-                    size=fraction.shape[-2:],
-                    mode="bilinear",
-                    align_corners=True,
-                )
-            else:
-                sar_lr = sar_hr
-            x = torch.cat([fraction, sar_lr], dim=1)
-        else:
-            x = fraction
-
-        # Upsample fused tensor to target resolution (e.g., 64×64 → 192×192 when scale_factor=3)
-        x = self.initial_upsample(x)
+        # Upsample fraction to target resolution
+        x = self.initial_upsample(fraction)
         
         # Encoder path
         x = self.conv_in(x)
@@ -814,6 +797,9 @@ class Model(nn.Module):
         self.dropout_rate = dropout_rate
         self.attention_dropout_rate = attention_dropout_rate
 
+        self.sar_encoder = ResNetEncoder(in_channels=sar_channels)
+        self.sar_backbone = self.sar_encoder.encoder
+
         self.transformer = Transformer(
             img_size,
             patch_size,
@@ -828,6 +814,14 @@ class Model(nn.Module):
             hybrid,
         )
         self.opt_backbone = self.transformer.embeddings.hybrid_model.encoder
+
+        self.bridge1 = CrossModalBridge(64)
+        self.bridge2 = CrossModalBridge(128)
+        self.bridge3 = CrossModalBridge(256)
+
+        self.fusion1 = SEFusion(64)
+        self.fusion2 = SEFusion(128)
+        self.fusion3 = SEFusion(256)
 
         self.decoder = DecoderCup(
             hidden_size,
@@ -848,12 +842,10 @@ class Model(nn.Module):
             kernel_size=3,
             upsampling=2,
         )
-        # [SCHEME_A] HR 超分支：输入通道 = 1 (fraction) + sar_channels (HR S1)
-        # 超分分辨率从 64×64 → 192×192，对应放大 3 倍
-        self.srm = SuperResolutionMapping(
-            in_channels=1 + sar_channels,
+        self.srm=SuperResolutionMapping(
+            in_channels=1,
             base_channels=64,
-            scale_factor=3,
+            scale_factor=4,
         )
 
     def forward_resnet_stage(self, x, backbone, stage_idx):
@@ -861,6 +853,7 @@ class Model(nn.Module):
             x = backbone.conv1(x)
             x = backbone.bn1(x)
             x = backbone.relu(x)
+            return x
         elif stage_idx == 1:
             x = backbone.maxpool(x)
             x = backbone.layer1(x)
@@ -876,78 +869,158 @@ class Model(nn.Module):
         self,
         opt,
         sar,
-        return_stats: bool = False,
-        return_viz: bool = False,
+        return_stats=False,
+        return_viz=False,
     ):
-        """[SCHEME_A] LR 仅用光学特征；HR 分支使用 fraction + HR S1。"""
-
-        # 1) ResNet 光学特征金字塔
+        # 1. Stage 0: Conv1
+        sar_0 = self.forward_resnet_stage(sar, self.sar_backbone, 0)
         opt_0 = self.forward_resnet_stage(opt, self.opt_backbone, 0)
+
+        sar_feat_list = [sar_0]
         opt_feat_list = [opt_0]
 
+        # 2. Stage 1: MaxPool + Layer1
+        sar_1 = self.forward_resnet_stage(sar_0, self.sar_backbone, 1)
         opt_1 = self.forward_resnet_stage(opt_0, self.opt_backbone, 1)
+
+        # Bridge 1 (64ch)
+        opt_1, sar_1, g_so1, g_os1 = self.bridge1(opt_1, sar_1)
+
+        sar_feat_list.append(sar_1)
         opt_feat_list.append(opt_1)
 
+        # 3. Stage 2: Layer2
+        sar_2 = self.forward_resnet_stage(sar_1, self.sar_backbone, 2)
         opt_2 = self.forward_resnet_stage(opt_1, self.opt_backbone, 2)
+
+        # Bridge 2 (128ch)
+        opt_2, sar_2, g_so2, g_os2 = self.bridge2(opt_2, sar_2)
+
+        sar_feat_list.append(sar_2)
         opt_feat_list.append(opt_2)
 
+        # 4. Stage 3: Layer3
+        sar_3 = self.forward_resnet_stage(sar_2, self.sar_backbone, 3)
         opt_3 = self.forward_resnet_stage(opt_2, self.opt_backbone, 3)
+
+        # Bridge 3 (256ch)
+        opt_3, sar_3, g_so3, g_os3 = self.bridge3(opt_3, sar_3)
+
+        sar_feat_list.append(sar_3)
         opt_feat_list.append(opt_3)
 
+        # 5. Stage 4: Layer4
         opt_4 = self.forward_resnet_stage(opt_3, self.opt_backbone, 4)
 
-        # 2) ViT 编码（使用预计算的 opt_4 特征）
+        # Input to Transformer (using precomputed opt_4)
         x, attn_weights, _ = self.transformer(opt, precomputed_feature=opt_4)
 
-        # 3) Decoder：仅使用光学 skip 特征
-        fused_features = [
-            opt_feat_list[3],  # 最深层
-            opt_feat_list[2],
-            opt_feat_list[1],
-            opt_feat_list[0],  # 最浅层
-        ]
+        fused_features = []
+
+        # Fusion Part
+        f3, s3 = self.fusion3(opt_feat_list[3], sar_feat_list[3])
+        fused_features.append(f3)
+
+        f2, s2 = self.fusion2(opt_feat_list[2], sar_feat_list[2])
+        fused_features.append(f2)
+
+        f1, s1 = self.fusion1(opt_feat_list[1], sar_feat_list[1])
+        fused_features.append(f1)
+
+        fused_features.append(opt_feat_list[0])
+
+        # Decoder Part
         x = self.decoder(x, fused_features)
-
-        # 4) LR segmentation & boundary (30m 丰度估计)
+        #在这加超分映射还是在下面
         logits = self.segmentation_head(x)
-        boundary_logits = self.boundary_head(x)
-
-        # 5) HR super-resolution branch: fraction + HR S1
-        fraction = (1 + torch.tanh(logits)) / 2  # [1 + tanh(·)] / 2
-        water_map = self.srm(fraction, sar)
-
-        # 6) 统计信息
+        boundary_logits = self.boundary_head(x)#双线性上采样
+        #由这里再做超分映射，这里存疑  需要向师兄确认能不能直接加这个，如果通过修改损失函数变更监督信号的话
+        fraction = (1 + torch.tanh(logits)) / 2  # 激活函数按论文改为 [1 + tanh(·)] / 2  原来是torch.sigmoid(logits)
+        water_map=self.srm(fraction)
         stats = {}
         if return_stats:
+            # Encoder Output
             stats["Encoder/opt_emb_mean"] = opt_feat_list[3].abs().mean()
             stats["Encoder/opt_emb_std"] = opt_feat_list[3].abs().std()
             stats["Encoder/opt_emb_raw"] = opt_feat_list[3].abs()
 
-            stats["SR/water_map_mean"] = water_map.sigmoid().mean()
-            stats["SR/water_map_std"] = water_map.sigmoid().std()
-            stats["SR/water_map_raw"] = water_map
+            stats["Encoder/sar_emb_mean"] = sar_feat_list[3].abs().mean()
+            stats["Encoder/sar_emb_std"] = sar_feat_list[3].abs().std()
+            stats["Encoder/sar_emb_raw"] = sar_feat_list[3].abs()
 
-            # Attention 熵（可选）
+            # Bridge Gates Stats
+            stats["CMB/gate_so1"] = g_so1.mean()
+            stats["CMB/gate_so1_std"] = g_so1.std()
+            stats["CMB/gate_so1_raw"] = g_so1
+
+            stats["CMB/gate_os1"] = g_os1.mean()
+            stats["CMB/gate_os1_std"] = g_os1.std()
+            stats["CMB/gate_os1_raw"] = g_os1
+
+            stats["CMB/gate_so2"] = g_so2.mean()
+            stats["CMB/gate_so2_std"] = g_so2.std()
+            stats["CMB/gate_so2_raw"] = g_so2
+
+            stats["CMB/gate_os2"] = g_os2.mean()
+            stats["CMB/gate_os2_std"] = g_os2.std()
+            stats["CMB/gate_os2_raw"] = g_os2
+
+            stats["CMB/gate_so3"] = g_so3.mean()
+            stats["CMB/gate_so3_std"] = g_so3.std()
+            stats["CMB/gate_so3_raw"] = g_so3
+
+            stats["CMB/gate_os3"] = g_os3.mean()
+            stats["CMB/gate_os3_std"] = g_os3.std()
+            stats["CMB/gate_os3_raw"] = g_os3
+
+            # SEFusion Stats
+            stats["Fusion/layer3_weight_mean"] = s3["fusion_weight_mean"]
+            stats["Fusion/layer3_weight_std"] = s3["fusion_weight_std"]
+            stats["Fusion/layer3_weight_raw"] = s3["fusion_weight_raw"]
+
+            stats["Fusion/layer2_weight_mean"] = s2["fusion_weight_mean"]
+            stats["Fusion/layer2_weight_std"] = s2["fusion_weight_std"]
+            stats["Fusion/layer2_weight_raw"] = s2["fusion_weight_raw"]
+
+            stats["Fusion/layer1_weight_mean"] = s1["fusion_weight_mean"]
+            stats["Fusion/layer1_weight_std"] = s1["fusion_weight_std"]
+            stats["Fusion/layer1_weight_raw"] = s1["fusion_weight_raw"]
+
+            stats["Fusion/corr_opt"] = torch.nn.functional.cosine_similarity(
+                f3.view(f3.size(0), -1),
+                opt_feat_list[3].view(f3.size(0), -1),
+            ).mean()
+            stats["Fusion/corr_sar"] = torch.nn.functional.cosine_similarity(
+                f3.view(f3.size(0), -1),
+                sar_feat_list[3].view(f3.size(0), -1),
+            ).mean()
+
+            # Attention Stats
+            stats["Attention/entropy"] = 0.0
             if attn_weights:
                 last_attn = attn_weights[-1]
                 entropy = -(last_attn * torch.log(last_attn + 1e-9)).sum(dim=-1).mean()
                 stats["Attention/entropy"] = entropy
-            else:
-                stats["Attention/entropy"] = torch.tensor(0.0, device=opt.device)
 
-        # 7) 可视化辅助数据
         if return_viz:
             viz_data = {
                 "Attention/weights": attn_weights,
+                "Bridge/Gates": {
+                    "so1": g_so1,
+                    "os1": g_os1,
+                    "so2": g_so2,
+                    "os2": g_os2,
+                    "so3": g_so3,
+                    "os3": g_os3,
+                },
+                "Fusion/weights": {"s3": s3, "s2": s2, "s1": s1},
                 "opt_features": opt_feat_list,
-                "sar_raw": sar,
-                "water_map": water_map,
+                "sar_features": sar_feat_list,
             }
         else:
             viz_data = None
 
-        # 保持与 pipeline.py 一致的返回顺序：(seg, boundary, stats, viz)
-        return logits, boundary_logits, stats, viz_data
+        return logits, boundary_logits, water_map, viz_data #
 
     def load_weight(self, weights_path_resnet, weights_path_vit):
         if weights_path_resnet and os.path.exists(weights_path_resnet):
@@ -1033,33 +1106,126 @@ class Model(nn.Module):
 
 
 if __name__ == "__main__":
-    """简单的数据流自检：模拟 64×64 → 192×192 的超分场景。"""
+    import time
+    from thop import profile
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
 
-    # 构建模型（不强制加载预训练权重，避免首次运行被下载阻塞）
     model = Model(num_classes=1, optical_channels=4, sar_channels=2).to(device)
+    if config.get("weights_path_vit"):
+        vit_config_path = config["weights_path_vit"]
+        if os.path.isabs(vit_config_path):
+            weights_path = vit_config_path
+        else:
+            hub_dir = torch.hub.get_dir()
+            weights_path = os.path.join(hub_dir, "checkpoints", vit_config_path)
+
+        if not os.path.exists(weights_path):
+            logging.info(f"ViT weights not found at {weights_path}, attempting to download...")
+            try:
+                # Generic URL for ViT-B/16 (ImageNet-21k)
+                url = "https://storage.googleapis.com/vit_models/imagenet21k/ViT-B_16.npz"
+                import wget
+
+                os.makedirs(os.path.dirname(weights_path), exist_ok=True)
+                wget.download(url, weights_path)
+                logging.info(f"\nDownloaded weights to {weights_path}")
+            except Exception as e:
+                logging.warning(f"Failed to download ViT weights: {e}. Training will proceed from scratch.")
+
+        if os.path.exists(weights_path):
+            model.load_weight(config.get("weights_path_resnet"), weights_path)
     model.eval()
+    opt_input = torch.randn(1, 4, 256, 256).to(device)
+    sar_input = torch.randn(1, 2, 256, 256).to(device)
 
-    # 假输入：B=2，LR 光学 64×64，HR SAR 192×192
-    opt_input = torch.randn(2, 4, 256, 256).to(device)
-    sar_input = torch.randn(2, 2, 192, 192).to(device)
+    macs, params = profile(model, inputs=(opt_input, sar_input), verbose=False)
+    flops = macs * 2
+    print(f"{'Theoretical':<20} | {'Metric':<15} | {'Value':<15}")
+    print("-" * 60)
+    print(f"{'':<20} | {'Params (M)':<15} | {params / 1e6:.2f}")
+    print(f"{'':<20} | {'FLOPs (G)':<15} | {flops / 1e9:.2f}")
+    print(f"{'':<20} | {'MACs (G)':<15} | {macs / 1e9:.2f}")
 
-    with torch.no_grad():
-        seg_logits, bd_logits, stats, viz = model(opt_input, sar_input, return_stats=True, return_viz=True)
+    def estimate_memory_access(model, opt, sar):
+        total_mem_rw = 0
 
-    print("=== Data Flow Test (64 → 192) ===")
-    print(f"Seg logits shape:       {tuple(seg_logits.shape)}")
-    print(f"Boundary logits shape:  {tuple(bd_logits.shape)}")
-    if "SR/water_map_raw" in stats:
-        wm = stats["SR/water_map_raw"]
-        print(f"Water map logits shape: {tuple(wm.shape)}")
+        def hook(module, input, output):
+            nonlocal total_mem_rw
+            for i in input:
+                if isinstance(i, torch.Tensor):
+                    total_mem_rw += i.numel() * i.element_size()
+            if isinstance(output, torch.Tensor):
+                total_mem_rw += output.numel() * output.element_size()
+            for p in module.parameters():
+                total_mem_rw += p.numel() * p.element_size()
+
+        hooks = []
+        for m in model.modules():
+            if isinstance(m, (nn.Conv2d, nn.Linear, nn.BatchNorm2d, nn.LayerNorm)):
+                hooks.append(m.register_forward_hook(hook))
+
+        with torch.no_grad():
+            model(opt, sar)
+
+        for h in hooks:
+            h.remove()
+
+        return total_mem_rw
+
+    model = Model(num_classes=1, optical_channels=4, sar_channels=2).to(device)
+    mem_rw_bytes = estimate_memory_access(model, opt_input, sar_input)
+    print("-" * 60)
+    print(f"{'Hardware':<20} | {'Mem Access (MB)':<15} | {mem_rw_bytes / 1e6:.2f}")
+
+    for _ in range(10):
+        _ = model(opt_input, sar_input)
+    runs = 50
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(runs):
+            _ = model(opt_input, sar_input)
+        end.record()
+        torch.cuda.synchronize()
+        avg_latency_ms = start.elapsed_time(end) / runs
     else:
-        print("Water map logits not found in stats.")
-    print(f"Stats keys:             {list(stats.keys())}")
-    if viz is not None:
-        print(f"Viz keys:               {list(viz.keys())}")
-        if "water_map" in viz:
-            print(f"Viz water_map shape:    {tuple(viz['water_map'].shape)}")
-    print("Data flow test finished.")
+        t0 = time.time()
+        for _ in range(runs):
+            _ = model(opt_input, sar_input)
+        avg_latency_ms = (time.time() - t0) * 1000 / runs
+
+    print("-" * 60)
+    print(f"{'Speed (B=1)':<20} | {'Latency (ms)':<15} | {avg_latency_ms:.2f}")
+
+    batch_size_throughput = 4
+    opt_batch = torch.randn(batch_size_throughput, 4, 256, 256).to(device)
+    sar_batch = torch.randn(batch_size_throughput, 2, 256, 256).to(device)
+    runs_throughput = 20
+    for _ in range(5):
+        _ = model(opt_batch, sar_batch)
+
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+        start = time.time()
+        for _ in range(runs_throughput):
+            _ = model(opt_batch, sar_batch)
+        torch.cuda.synchronize()
+        total_time = time.time() - start
+    else:
+        start = time.time()
+        for _ in range(runs_throughput):
+            _ = model(opt_batch, sar_batch)
+        total_time = time.time() - start
+
+    fps = (runs_throughput * batch_size_throughput) / total_time
+    gsd_m = 10
+    area_per_img_km2 = (256 * gsd_m / 1000) ** 2
+    throughput_km2_s = fps * area_per_img_km2
+
+    print("-" * 60)
+    print(f"{'Throughput':<20} | {'FPS (img/s)':<15} | {fps:.2f}")
+    print(f"{f'(B={batch_size_throughput})':<20} | {'Area (km²/s)':<15} | {throughput_km2_s:.2f}")
+    print("=" * 60)

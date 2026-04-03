@@ -1,0 +1,50 @@
+# --- 深度学习与模型 ---
+*.pth
+*.pt
+*.ckpt
+*.weights
+*.h5
+*.onnx
+# 排除模型导出文件夹
+models/saved/
+checkpoints/
+
+# --- 数据与大文件 ---
+# 遥感影像大文件
+*.tif
+*.tiff
+*.img
+*.nc
+# 数据集目录
+data/
+datasets/
+# 训练生成的图像或预测结果
+results/
+runs/
+output/
+logs/
+
+# --- Python 环境 ---
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.venv
+env/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+
+# --- 编辑器与系统 ---
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.log
+
+# --- 文献与笔记 (如果你的代码里混了论文) ---
+*.pdf
+.obsidian/
+.zotero/
